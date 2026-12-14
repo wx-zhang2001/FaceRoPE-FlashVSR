@@ -1,0 +1,18 @@
+# Reference target: Python 3.11. Install matching CUDA PyTorch first.
+torch>=2.6,<2.8
+torchvision>=0.21,<0.23
+numpy>=2.0,<2.3
+Pillow>=10
+opencv-python-headless>=4.10
+scipy>=1.13
+tqdm>=4.66
+einops>=0.8
+imageio>=2.37
+imageio-ffmpeg>=0.6
+safetensors>=0.5
+huggingface-hub>=0.28
+onnxruntime>=1.19
+onnx>=1.16
+ninja
+# Install nvdiffrast separately with a CUDA toolkit, as described in GUIDE.md.
+# Optional: lpips for --lpips.
