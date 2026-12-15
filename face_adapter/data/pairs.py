@@ -84,7 +84,7 @@ def decode(path, length, rng, training):
     # Frame index selection avoids rounding timestamps for variable frame rates.
     cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '2', '-noautorotate',
            '-i', str(path), '-map', '0:v:0', '-vf', f'trim=start_frame={start}:end_frame={start+length}',
-           '-vsync', '0', '-frames:v', str(length), '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
+           '-fps_mode', 'passthrough', '-frames:v', str(length), '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
     raw = subprocess.check_output(cmd)
     if len(raw) != length*h*w*3:
         raise ValueError('Decoded a short or variable-size clip')

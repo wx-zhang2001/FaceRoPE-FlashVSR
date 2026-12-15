@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 import torch
 from face_adapter.flash import Flash
 from face_adapter.geometry import Geometry
-from face_adapter.model import load_adapter
+from face_adapter.model import FaceAdapter,load_adapter
 from face_adapter.cache import write_json
 
 
@@ -18,6 +18,7 @@ def main():
     p.add_argument('--flash-root',required=True)
     p.add_argument('--face-root')
     p.add_argument('--checkpoint')
+    p.add_argument('--untrained',action='store_true',help='Evaluate the initialized, never-trained adapter')
     p.add_argument('--reference-image',action='append',default=[],help='Repeat once per person')
     p.add_argument('--input-video',required=True,type=Path)
     p.add_argument('--output',type=Path,required=True)
@@ -32,19 +33,21 @@ def main():
     p.add_argument('--decode-every',type=int,default=4)
     p.add_argument('--png-dir',type=Path,help='Optional uncompressed RGB output for evaluation')
     a=p.parse_args()
+    if a.checkpoint and a.untrained:
+        p.error('Choose either --checkpoint or --untrained, not both')
     if a.output.exists() or a.output.resolve()==a.input_video.resolve():
         p.error('Choose a fresh output path')
     if a.scale<1 or a.limit<0 or not 0<=a.strength<=2:
         p.error('Invalid scaling, frame limit or strength')
     if a.decode_every<=0 or a.decode_every%4:
         p.error('--decode-every must be a positive multiple of four')
-    if a.checkpoint and not a.reference_image and a.strength:
+    if (a.checkpoint or a.untrained) and not a.reference_image and a.strength:
         p.error('Missing --reference-image for guided inference')
     if not -1<=a.threshold<=1 or not 0<=a.margin<=2:
         p.error('Invalid matching thresholds')
     use=bool(a.reference_image and a.strength)
-    if use and not (a.face_root and a.checkpoint):
-        p.error('For guided inference provide --checkpoint and --face-root')
+    if use and not (a.face_root and (a.checkpoint or a.untrained)):
+        p.error('For guided inference provide --checkpoint or --untrained, and --face-root')
     if a.trust_single and len(a.reference_image)!=1:
         p.error('--trust-single requires exactly one known identity')
     if a.png_dir:
@@ -52,11 +55,14 @@ def main():
     flash=Flash(a.flash_root,a.device,a.seed,a.decode_every)
     model,geo,refs=None,None,[]
     if use:
-        model,state=load_adapter(a.checkpoint,a.device)
-        if flash.signature!=state['signature']:
-            raise ValueError('Checkpoint uses a different TCDecoder. Check FlashVSR+ revision and weights.')
-        if state['extraction'].get('synthetic'):
-            raise ValueError('Smoke-test checkpoints are not usable for production')
+        if a.untrained:
+            model=FaceAdapter(channels=flash.tail[0].in_channels,seed=a.seed).to(a.device).eval()
+        else:
+            model,state=load_adapter(a.checkpoint,a.device)
+            if flash.signature!=state['signature']:
+                raise ValueError('Checkpoint uses a different TCDecoder. Check FlashVSR+ revision and weights.')
+            if state['extraction'].get('synthetic'):
+                raise ValueError('Smoke-test checkpoints are not usable for production')
         geo=Geometry(a.face_root,a.device)
         for path in a.reference_image:
             with Image.open(path) as img:
@@ -118,6 +124,7 @@ def main():
         check.release()
     temp.rename(a.output)
     stats=dict(frames=count,faces_updated=result.hits,reference_count=len(refs),
+               adapter_mode='untrained' if a.untrained else 'checkpoint' if a.checkpoint else 'frozen_baseline',
                fps_in=fps,height=h,width=w,processing_seconds=seconds,
                frames_per_second=count/seconds,peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20)
     write_json(str(a.output)+'.json',stats)

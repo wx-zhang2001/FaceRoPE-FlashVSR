@@ -23,8 +23,9 @@ conda create -n facerope4 -c conda-forge python=3.11 pip ffmpeg -y
 conda activate facerope4
 # 如果节点没有 CUDA 开发工具，再在这个环境内安装
 # conda install -c conda-forge cuda-nvcc=12.8 cuda-cudart-dev=12.8 cuda-driver-dev=12.8
-export FLASH_ROOT="$HOME/models/FlashVSR_Plus"
-export FACE_ROOT="$HOME/models/TIGER"
+export PRETRAIN_ROOT="$HOME/ZWX/pretrain"
+export FLASH_ROOT="$PRETRAIN_ROOT/FlashVSR_Plus"
+export FACE_ROOT="$PRETRAIN_ROOT/TIGER"
 export FVSR="$HOME/data/FVSR"
 export CACHE="$HOME/scratch/facerope-pilot"
 export RUN="$PWD/runs/pilot"
@@ -68,6 +69,15 @@ python verify_gpu.py --flash-root "$FLASH_ROOT" --face-root "$FACE_ROOT" \
 
 最后一步使用匹配的一人视频和参考照片。若输入已插值至目标尺寸，改用 `--scale 1`。它用输入作为诊断目标，检查局部回放与原始解码、旋转尺度梯度和在线写入，不保存训练权重。17 帧用于跨过第一段 13 帧的边界。若只在首段检测到人脸，应换一段跨段可见的视频。诊断阈值 4 为 8 位像素平均误差的粗略排错值。
 
+已有 FVSR 视频与参考图时，可运行真实媒体冒烟流程。该入口不会调用 `make_smoke_cache.py`，也不会修改原始媒体；它只选取现有片段并生成一个小型 CSV 清单，支持 `genvideo/FSR_xxx_xxx/` 千条分片布局。默认使用 2 个训练身份、1 个验证身份和 2 个测试身份，依次完成预检、真实特征提取、两步训练、续训到第三步、正确/错误参考与零强度测试、Oracle，以及带参考图和训练检查点的 4× 单卡视频推理。推理探测会从入选视频截取少量帧并缩小为临时 LR 输入，该文件仅用于验证完整推理链路，不替代原始数据集。输出检查包括帧数、宽高和实际人脸写入次数。请为缓存和输出使用新目录。
+
+```bash
+export FVSR="$HOME/data/FVSR"
+export CACHE="$HOME/scratch/facerope-existing-smoke"
+export RUN="$PWD/runs/existing-smoke"
+DEVICE=cuda:0 bash scripts/smoke_existing.sh
+```
+
 ## 5. FVSR 数据格式
 
 默认在 FVSR 根目录读取 `face_ref_pairs_100k.csv`，路径相对 FVSR。视频为 HQ 或伪 HQ。若由生成模型提供目标，请在实验中注明伪真值。每张参考照片应只有一个清晰人脸。多个参考路径使用分号分隔，单次随机选一张，验证与测试固定第一张可用照片。
@@ -94,7 +104,20 @@ python prepare_data.py --data-root "$FVSR" --cache "$CACHE" --split train --pref
 LIMIT=16 STEPS=20 bash scripts/run_experiment.sh
 ```
 
-**正式分步执行**。为正式数据另选目录，先按 64 条候选预估磁盘，再分批扩大。下列 `--limit` 是四卡合计候选数量。训练分片独立写盘，进程启动时检查数据快照。验证与测试使用相同提取配置。
+**在线训练（大数据、少量轮次）**。`train_online.py` 直接从现有视频和参考图现场退化并提取冻结特征，随后立即训练适配器，不保存全量训练片段的 `.pt` 特征缓存。输出目录只包含检查点、配置和指标。多卡无匹配位置会同步跳过，续训保存统一的 `online_cursor`。小验证/测试缓存仍用于重复评估和消融。
+
+先为分片视频布局生成一次修正后的完整清单。训练和验证都在线提取，不需要评估缓存：
+
+```bash
+export CSV="$PWD/runs/dataset-main/available_pairs.csv"
+python scripts/build_available_manifest.py --data-root "$FVSR" --output "$CSV"
+export RUN="$PWD/runs/online-main"
+bash scripts/online_gpu.sh
+```
+
+`online_gpu.sh` 默认四卡、梯度累积 2、每次更新 8 段、5000 步，验证直接在线进行并记录无匹配数量。NCCL 异常时可显式追加 `--backend gloo`，但应记录通信后端及性能差异。续训时追加 `--resume "$RUN/last.pt" --max-steps 7500`，必须使用同一清单和提取配置，不能在续训中增加数据。当前仅 SDPA 后端时建议先用 `640×384` 做链路测试；原始 `1344×768` 可使用已验证的 `triton_block_sparse` 后端。缓存版流程仍适用于多轮回放和多组消融。
+
+**正式分步执行（缓存版）**。为正式数据另选目录，先按 64 条候选预估磁盘，再分批扩大。下列 `--limit` 是四卡合计候选数量。训练分片独立写盘，进程启动时检查数据快照。验证与测试使用相同提取配置。
 
 ```bash
 export CACHE="$HOME/scratch/facerope-main"
@@ -147,6 +170,8 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/infer_one.sh "$LR_VIDEO" "$REF_IMAGE" "$RUN/
 CUDA_VISIBLE_DEVICES=0 python infer.py --flash-root "$FLASH_ROOT" --input-video "$LR_VIDEO" \
   --scale 4 --output "$RUN/baseline.mp4" --png-dir "$RUN/png_base"
 ```
+
+未训练适配器对照必须显式使用 `--untrained`，并同时提供 `--face-root` 与 `--reference-image`，不能传 `--checkpoint`。输出统计中的 `adapter_mode` 应为 `untrained`。`scripts/make_four_way_comparison.py` 可按低清输入、GT、官方 Turbo、Ours 未训练适配器的顺序生成四联视频。
 
 如果 Slurm 已分配其他编号，请保留原掩码并选择其中一张卡。推理脚本默认选当前可见的第一张卡，可追加 `--reference-image second.png` 为第二个人提供参考。没有可靠匹配时使用冻结基线。默认检测匹配余弦阈值 0.32、双向分数差 0.06，需要验证集校准。仅在确认同一人且画面始终是单人时使用 `--trust-single`。测试错身份时禁用此选项。
 

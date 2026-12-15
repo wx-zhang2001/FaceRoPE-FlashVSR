@@ -1,5 +1,6 @@
 """Data path, geometry math and distributed scheduling without a model or GPU."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -122,18 +123,35 @@ class PipelineTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'ffmpeg/ffprobe unavailable')
     def test_real_video_roundtrip(self):
+        external_video = os.getenv('FVSR_TEST_VIDEO')
+        external_reference = os.getenv('FVSR_TEST_REFERENCE')
+        if bool(external_video) != bool(external_reference):
+            self.fail('Set both FVSR_TEST_VIDEO and FVSR_TEST_REFERENCE or neither')
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
-            video = p/'in.mkv'
-            photo = p/'photo.png'
-            Image.new('RGB', (40,40)).save(photo)
-            subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','testsrc2=s=96x64:r=8',
-                            '-frames:v','13','-c:v','ffv1',str(video)], check=True)
+            if external_video:
+                video = Path(external_video).resolve()
+                photo = Path(external_reference).resolve()
+                self.assertTrue(video.is_file())
+                self.assertTrue(photo.is_file())
+            else:
+                video = p/'in.mkv'
+                photo = p/'photo.png'
+                Image.new('RGB', (40,40)).save(photo)
+                subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','testsrc2=s=96x64:r=8',
+                                '-frames:v','13','-c:v','ffv1',str(video)], check=True)
+            info = json.loads(subprocess.check_output([
+                'ffprobe','-v','error','-select_streams','v:0','-show_entries',
+                'stream=width,height,nb_frames','-of','json',str(video)]))
+            stream = info['streams'][0]
+            width, height, count = stream['width'], stream['height'], int(stream['nb_frames'])
+            ratio = min(128/width, 128/height)
+            expected_content = [round(width*ratio), round(height*ratio)]
             record = dict(video=video, refs=[photo])
             a = sample(record, (128,128), 9, CFG, 4, 123, False)
-            self.assertEqual(a['start_frame'], 2)
+            self.assertEqual(a['start_frame'], (count-9)//2)
             self.assertEqual(len(a['lq']), 9)
-            self.assertEqual(a['degradation']['content_size'], [128,85])
+            self.assertEqual(a['degradation']['content_size'], expected_content)
             self.assertEqual(a['hq'][0].size, (128,128))
             with self.assertRaises(ValueError):
-                sample(record, (128,128), 17, CFG, 4, 123, False)
+                sample(record, (128,128), count+1, CFG, 4, 123, False)
